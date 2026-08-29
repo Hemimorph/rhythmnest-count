@@ -1,0 +1,8 @@
+.env.json
+.env.json5
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.egg-info/
+result
