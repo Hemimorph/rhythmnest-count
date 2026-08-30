@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import logging
 
 import httpx
 import pytest
@@ -99,6 +101,123 @@ async def test_rooms_are_sent_as_independent_model_requests() -> None:
     assert "机位名称" not in str(first_content)
     assert "统计一号房人数" in str(first_content)
     assert "统计二号房人数" not in str(first_content)
+
+
+@pytest.mark.asyncio
+async def test_each_room_starts_model_after_its_own_images_finish() -> None:
+    config = make_config(two_rooms=True)
+    slow_image_release = asyncio.Event()
+    slow_image_started = asyncio.Event()
+    first_model_started = asyncio.Event()
+    both_models_started = asyncio.Event()
+    model_release = asyncio.Event()
+    first_room_images_finished = 0
+    slow_image_finished = False
+    model_started = 0
+
+    async def image_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal first_room_images_finished, slow_image_finished
+        if request.url.path.endswith("room-two.png"):
+            slow_image_started.set()
+            await slow_image_release.wait()
+            slow_image_finished = True
+        else:
+            first_room_images_finished += 1
+        return httpx.Response(200, content=png_bytes(), request=request)
+
+    async def model_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal model_started
+        body = json.loads(request.content)
+        prompt = body["messages"][0]["content"][0]["text"]
+        if "一号房" in prompt:
+            assert first_room_images_finished == 2
+            first_model_started.set()
+        else:
+            assert slow_image_finished
+        model_started += 1
+        if model_started == 2:
+            both_models_started.set()
+        await model_release.wait()
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": "1人"}}
+                ]
+            },
+            request=request,
+        )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(image_handler)) as image_client,
+        httpx.AsyncClient(transport=httpx.MockTransport(model_handler)) as model_client,
+    ):
+        analysis = asyncio.create_task(
+            RoomAnalyzer(config, image_client, model_client).analyze_all()
+        )
+        try:
+            await asyncio.wait_for(slow_image_started.wait(), timeout=1)
+            await asyncio.wait_for(first_model_started.wait(), timeout=1)
+            assert not slow_image_finished
+
+            slow_image_release.set()
+            await asyncio.wait_for(both_models_started.wait(), timeout=1)
+            assert model_started == 2
+
+            model_release.set()
+            results = await asyncio.wait_for(analysis, timeout=1)
+        finally:
+            slow_image_release.set()
+            model_release.set()
+            if not analysis.done():
+                analysis.cancel()
+
+    assert [result.room_name for result in results] == ["一号房", "二号房"]
+
+
+@pytest.mark.asyncio
+async def test_room_timing_logs_each_stage_and_total_latency(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = make_config()
+
+    def image_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=png_bytes(), request=request)
+
+    def model_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": "1人"}}
+                ]
+            },
+            request=request,
+        )
+
+    with caplog.at_level(logging.INFO, logger="rhythmnest_count.service"):
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(image_handler)
+            ) as image_client,
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(model_handler)
+            ) as model_client,
+        ):
+            await RoomAnalyzer(config, image_client, model_client).analyze_all()
+
+    messages = [record.getMessage() for record in caplog.records]
+    stage_messages = [message for message in messages if "room stage finished" in message]
+    assert [
+        next(stage for stage in ("image_fetch", "model_queue", "model_call") if stage in message)
+        for message in stage_messages
+    ] == ["image_fetch", "model_queue", "model_call"]
+    assert all("latency_ms=" in message for message in stage_messages)
+    assert all("total_latency_ms=" in message for message in stage_messages)
+    assert any(
+        "room task finished room=一号房 status=success total_latency_ms=" in message
+        for message in messages
+    )
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +21,23 @@ MAX_REQUEST_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 8192
 MAX_MANY_IMAGE_DIMENSION = 4096
 MANY_IMAGES_THRESHOLD = 15
+
+
+def _log_room_stage_timing(
+    room_name: str,
+    stage: str,
+    stage_started: float,
+    task_started: float,
+) -> float:
+    finished = time.perf_counter()
+    LOGGER.info(
+        "room stage finished room=%s stage=%s latency_ms=%.1f total_latency_ms=%.1f",
+        room_name,
+        stage,
+        (finished - stage_started) * 1000,
+        (finished - task_started) * 1000,
+    )
+    return finished
 
 
 class CameraFetchError(Exception):
@@ -297,7 +315,41 @@ class RoomAnalyzer:
         self._image_client = image_client
         self._model_client = model_client
 
-    async def analyze_room(self, room: RoomConfig) -> RoomResult:
+    async def analyze_room(
+        self,
+        room: RoomConfig,
+        *,
+        model_semaphore: asyncio.Semaphore | None = None,
+    ) -> RoomResult:
+        task_started = time.perf_counter()
+        status = "exception"
+        try:
+            result = await self._analyze_room(
+                room,
+                task_started=task_started,
+                model_semaphore=model_semaphore,
+            )
+            status = "success" if result.succeeded else "error"
+            return result
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            LOGGER.info(
+                "room task finished room=%s status=%s total_latency_ms=%.1f",
+                room.name,
+                status,
+                (time.perf_counter() - task_started) * 1000,
+            )
+
+    async def _analyze_room(
+        self,
+        room: RoomConfig,
+        *,
+        task_started: float,
+        model_semaphore: asyncio.Semaphore | None,
+    ) -> RoomResult:
+        capture_started = time.perf_counter()
         capture_results = await asyncio.gather(
             *(
                 fetch_camera_image(
@@ -310,6 +362,9 @@ class RoomAnalyzer:
                 for camera_index, camera_url in enumerate(room.cameras, start=1)
             ),
             return_exceptions=True,
+        )
+        _log_room_stage_timing(
+            room.name, "image_fetch", capture_started, task_started
         )
 
         images: list[CapturedImage] = []
@@ -347,8 +402,27 @@ class RoomAnalyzer:
                 error="所有机位均超过模型图片限制",
             )
 
+        model_queue_started = time.perf_counter()
+
+        async def invoke_model() -> str:
+            model_started = _log_room_stage_timing(
+                room.name, "model_queue", model_queue_started, task_started
+            )
+            try:
+                return await call_deepseek(
+                    self._model_client, self._config, room, images
+                )
+            finally:
+                _log_room_stage_timing(
+                    room.name, "model_call", model_started, task_started
+                )
+
         try:
-            conclusion = await call_deepseek(self._model_client, self._config, room, images)
+            if model_semaphore is None:
+                conclusion = await invoke_model()
+            else:
+                async with model_semaphore:
+                    conclusion = await invoke_model()
         except ModelCallError as exc:
             LOGGER.warning("model call failed room=%s", room.name)
             return RoomResult(
@@ -367,14 +441,13 @@ class RoomAnalyzer:
         semaphore = asyncio.Semaphore(self._config.max_parallel_rooms)
 
         async def guarded(room: RoomConfig) -> RoomResult:
-            async with semaphore:
-                try:
-                    return await self.analyze_room(room)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    LOGGER.error("unexpected room analysis failure room=%s", room.name)
-                    return RoomResult(room_name=room.name, error="内部处理错误")
+            try:
+                return await self.analyze_room(room, model_semaphore=semaphore)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                LOGGER.error("unexpected room analysis failure room=%s", room.name)
+                return RoomResult(room_name=room.name, error="内部处理错误")
 
         return await asyncio.gather(*(guarded(room) for room in self._config.rooms))
 

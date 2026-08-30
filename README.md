@@ -29,6 +29,12 @@
 | `DEEPSEEK_REASONING_EFFORT` | `low` |
 | `DEEPSEEK_MAX_TOKENS` | `16384` |
 
+每个房间会并发抓取其全部机位图片；该房间的抓图任务全部结束后便立即请求大模型，
+无需等待其他房间。大模型请求并发数由 `RHYTHMNEST_MAX_PARALLEL_ROOMS` 限制。
+
+`INFO` 日志会按房间输出 `image_fetch`、`model_queue`、`model_call` 各阶段的
+`latency_ms` 和当时累计的 `total_latency_ms`，任务结束时还会输出状态及总延迟。
+
 `.env.json5` 支持注释、尾随逗号、单引号和未加引号的对象键。它会被 Git 和 Nix 源码过滤器排除，不会进入构建产物。不要把真实密钥写入 `.env.json5.example`。
 
 ## 运行与检查
