@@ -9,11 +9,12 @@ import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import quote, urlencode, urlsplit
 from uuid import uuid4
 
 import httpx
+import oss2  # type: ignore[import-untyped]
 from PIL import Image, UnidentifiedImageError
 from pydantic import AnyHttpUrl
 
@@ -26,6 +27,8 @@ MAX_REQUEST_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 8192
 MAX_MANY_IMAGE_DIMENSION = 4096
 MANY_IMAGES_THRESHOLD = 15
+MAX_BODY_COUNT_IMAGE_BYTES = 3 * 1024 * 1024
+BODY_COUNT_MEDIA_TYPES = frozenset({"image/jpeg", "image/png", "image/bmp"})
 
 
 def _log_room_stage_timing(
@@ -66,6 +69,13 @@ class BodyCountCallError(Exception):
         self.retryable = retryable
 
 
+class OssObjectError(Exception):
+    def __init__(self, public_message: str, *, retryable: bool = False) -> None:
+        super().__init__(public_message)
+        self.public_message = public_message
+        self.retryable = retryable
+
+
 @dataclass(frozen=True, slots=True)
 class CapturedImage:
     camera_index: int
@@ -73,6 +83,20 @@ class CapturedImage:
     data: bytes
     width: int
     height: int
+
+
+@dataclass(frozen=True, slots=True)
+class UploadedObject:
+    signed_url: AnyHttpUrl
+    version_id: str | None = None
+
+
+class TemporaryObjectStore(Protocol):
+    async def upload(
+        self, object_key: str, image: CapturedImage
+    ) -> UploadedObject: ...
+
+    async def delete(self, object_key: str, version_id: str | None) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +151,7 @@ def validate_image(camera_index: int, data: bytes) -> CapturedImage:
     media_types = {
         "JPEG": "image/jpeg",
         "PNG": "image/png",
+        "BMP": "image/bmp",
         "GIF": "image/gif",
         "WEBP": "image/webp",
     }
@@ -146,6 +171,115 @@ def validate_image(camera_index: int, data: bytes) -> CapturedImage:
 
 async def _retry_delay(attempt: int) -> None:
     await asyncio.sleep(min(0.25 * (2**attempt), 2.0))
+
+
+def _oss_error_for_exception(exc: BaseException, operation: str) -> OssObjectError:
+    LOGGER.warning(
+        "OSS operation failed operation=%s status=%s code=%s request_id=%s",
+        operation,
+        getattr(exc, "status", None),
+        getattr(exc, "code", None),
+        getattr(exc, "request_id", None),
+    )
+    if isinstance(exc, oss2.exceptions.RequestError):
+        return OssObjectError(f"OSS临时图片{operation}网络连接失败", retryable=True)
+
+    status = getattr(exc, "status", None)
+    if status in {401, 403}:
+        return OssObjectError(f"OSS临时图片{operation}认证或授权失败")
+    if status == 404:
+        return OssObjectError("OSS Bucket不存在或地域配置错误")
+    if status in {408, 425, 429} or isinstance(status, int) and status >= 500:
+        return OssObjectError(f"OSS临时图片{operation}服务暂时不可用", retryable=True)
+    if isinstance(exc, oss2.exceptions.ClientError) or (
+        isinstance(status, int) and 400 <= status < 500
+    ):
+        return OssObjectError(f"OSS临时图片{operation}请求无效")
+    return OssObjectError(f"OSS临时图片{operation}失败")
+
+
+class AliyunOssTemporaryObjectStore:
+    def __init__(self, config: RuntimeConfig) -> None:
+        access_key_id = config.aliyun_access_key_id
+        access_key_secret = config.aliyun_access_key_secret
+        bucket_name = config.aliyun_oss_bucket
+        if access_key_id is None or access_key_secret is None or bucket_name is None:
+            raise OssObjectError("未完整配置阿里云 OSS")
+
+        self._access_key_id = access_key_id.get_secret_value()
+        self._access_key_secret = access_key_secret.get_secret_value()
+        self._bucket_name = bucket_name
+        self._endpoint = str(config.aliyun_oss_endpoint)
+        self._region = config.aliyun_oss_region
+        self._timeout_seconds = config.body_count_timeout_seconds
+        self._expires_seconds = config.oss_signed_url_expires_seconds
+        self._retries = config.retries
+
+    def _bucket(self) -> Any:
+        auth = oss2.AuthV4(self._access_key_id, self._access_key_secret)
+        return oss2.Bucket(
+            auth,
+            self._endpoint,
+            self._bucket_name,
+            connect_timeout=self._timeout_seconds,
+            region=self._region,
+        )
+
+    def _upload_sync(self, object_key: str, image: CapturedImage) -> UploadedObject:
+        bucket = self._bucket()
+        signed_url = bucket.sign_url(
+            "GET", object_key, self._expires_seconds, slash_safe=True
+        )
+        result = bucket.put_object(
+            object_key,
+            image.data,
+            headers={
+                "Content-Type": image.media_type,
+                "x-oss-object-acl": "private",
+                "x-oss-forbid-overwrite": "true",
+            },
+        )
+        return UploadedObject(
+            signed_url=AnyHttpUrl(signed_url),
+            version_id=getattr(result, "versionid", None),
+        )
+
+    async def upload(self, object_key: str, image: CapturedImage) -> UploadedObject:
+        last_error = OssObjectError("OSS临时图片上传失败")
+        for attempt in range(self._retries + 1):
+            try:
+                return await asyncio.to_thread(self._upload_sync, object_key, image)
+            except OssObjectError as exc:
+                last_error = exc
+            except oss2.exceptions.OssError as exc:
+                last_error = _oss_error_for_exception(exc, "上传")
+
+            if not last_error.retryable or attempt == self._retries:
+                raise last_error
+            await _retry_delay(attempt)
+        raise last_error
+
+    def _delete_sync(self, object_key: str, version_id: str | None) -> None:
+        params = {"versionId": version_id} if version_id is not None else None
+        result = self._bucket().delete_object(object_key, params=params)
+        if result.status not in {200, 204}:
+            raise OssObjectError("OSS临时图片删除失败", retryable=True)
+
+    async def delete(self, object_key: str, version_id: str | None) -> None:
+        last_error = OssObjectError("OSS临时图片删除失败")
+        for attempt in range(self._retries + 1):
+            try:
+                await asyncio.to_thread(self._delete_sync, object_key, version_id)
+                return
+            except OssObjectError as exc:
+                last_error = exc
+            except oss2.exceptions.OssError as exc:
+                last_error = _oss_error_for_exception(exc, "删除")
+
+            if not last_error.retryable or attempt == self._retries:
+                raise last_error
+            await _retry_delay(attempt)
+        raise last_error
 
 
 async def fetch_camera_image(
@@ -459,6 +593,26 @@ async def call_aliyun_body_count(
     raise last_error
 
 
+def _validate_body_count_image(image: CapturedImage) -> None:
+    if len(image.data) > MAX_BODY_COUNT_IMAGE_BYTES:
+        raise BodyCountCallError("图片超过阿里云3MiB限制")
+    if image.media_type not in BODY_COUNT_MEDIA_TYPES:
+        raise BodyCountCallError("图片格式不受阿里云人体计数支持")
+
+
+def _temporary_object_key(image: CapturedImage) -> str:
+    extensions = {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/bmp": "bmp",
+    }
+    extension = extensions[image.media_type]
+    return (
+        f"rhythmnest-count/{datetime.now(UTC):%Y/%m/%d}/"
+        f"{uuid4().hex}.{extension}"
+    )
+
+
 class RoomAnalyzer:
     def __init__(
         self,
@@ -466,27 +620,37 @@ class RoomAnalyzer:
         image_client: httpx.AsyncClient,
         model_client: httpx.AsyncClient,
         aliyun_client: httpx.AsyncClient | None = None,
+        object_store: TemporaryObjectStore | None = None,
     ) -> None:
         self._config = config
         self._image_client = image_client
         self._model_client = model_client
         self._aliyun_client = aliyun_client or model_client
+        if object_store is None and config.body_count_enabled:
+            object_store = AliyunOssTemporaryObjectStore(config)
+        self._object_store = object_store
 
-    def _capture_tasks_for_rooms(self) -> dict[str, asyncio.Task[CapturedImage]]:
+    def _capture_tasks_for_analysis(self) -> dict[str, asyncio.Task[CapturedImage]]:
         tasks: dict[str, asyncio.Task[CapturedImage]] = {}
-        for room in self._config.rooms:
-            for camera_url in room.cameras:
-                key = str(camera_url)
-                if key not in tasks:
-                    tasks[key] = asyncio.create_task(
-                        fetch_camera_image(
-                            self._image_client,
-                            camera_url,
-                            0,
-                            timeout_seconds=self._config.fetch_timeout_seconds,
-                            retries=self._config.retries,
-                        )
+        urls: list[AnyHttpUrl] = []
+        if self._config.deepseek_enabled:
+            for room in self._config.rooms:
+                urls.extend(room.cameras)
+        if self._config.body_count_enabled:
+            urls.extend(target.url for target in self._config.body_count_targets)
+
+        for camera_url in urls:
+            key = str(camera_url)
+            if key not in tasks:
+                tasks[key] = asyncio.create_task(
+                    fetch_camera_image(
+                        self._image_client,
+                        camera_url,
+                        0,
+                        timeout_seconds=self._config.fetch_timeout_seconds,
+                        retries=self._config.retries,
                     )
+                )
         return tasks
 
     async def analyze_room(
@@ -628,9 +792,10 @@ class RoomAnalyzer:
             warnings=tuple(warnings),
         )
 
-    async def _analyze_model_outputs(self) -> tuple[RoomResult, ...]:
+    async def _analyze_model_outputs(
+        self, capture_tasks: dict[str, asyncio.Task[CapturedImage]]
+    ) -> tuple[RoomResult, ...]:
         semaphore = asyncio.Semaphore(self._config.max_parallel_rooms)
-        capture_tasks = self._capture_tasks_for_rooms()
 
         async def guarded(room: RoomConfig) -> RoomResult:
             try:
@@ -650,17 +815,73 @@ class RoomAnalyzer:
         )
         return tuple(results)
 
-    async def _analyze_body_counts(self) -> tuple[BodyCountResult, ...]:
+    async def _delete_temporary_object(
+        self, object_key: str, version_id: str | None
+    ) -> None:
+        object_store = self._object_store
+        if object_store is None:
+            raise OssObjectError("未配置OSS临时图片存储")
+
+        deletion = asyncio.create_task(object_store.delete(object_key, version_id))
+        try:
+            await asyncio.shield(deletion)
+        except asyncio.CancelledError:
+            try:
+                await deletion
+            except Exception:
+                LOGGER.exception(
+                    "OSS temporary object cleanup failed after cancellation key=%s",
+                    object_key,
+                )
+            raise
+
+    async def _count_body_url(
+        self,
+        image_url: AnyHttpUrl,
+        capture_tasks: dict[str, asyncio.Task[CapturedImage]],
+    ) -> int:
+        object_store = self._object_store
+        if object_store is None:
+            raise OssObjectError("未配置OSS临时图片存储")
+
+        image = await capture_tasks[str(image_url)]
+        _validate_body_count_image(image)
+        object_key = _temporary_object_key(image)
+        uploaded: UploadedObject | None = None
+        try:
+            uploaded = await object_store.upload(object_key, image)
+            person_number = await call_aliyun_body_count(
+                self._aliyun_client,
+                self._config,
+                uploaded.signed_url,
+            )
+        except BaseException:
+            try:
+                await self._delete_temporary_object(
+                    object_key,
+                    uploaded.version_id if uploaded is not None else None,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                LOGGER.exception(
+                    "OSS temporary object cleanup failed key=%s",
+                    object_key,
+                )
+            raise
+
+        await self._delete_temporary_object(object_key, uploaded.version_id)
+        return person_number
+
+    async def _analyze_body_counts(
+        self, capture_tasks: dict[str, asyncio.Task[CapturedImage]]
+    ) -> tuple[BodyCountResult, ...]:
         request_tasks: dict[str, asyncio.Task[int]] = {}
         for target in self._config.body_count_targets:
             key = str(target.url)
             if key not in request_tasks:
                 request_tasks[key] = asyncio.create_task(
-                    call_aliyun_body_count(
-                        self._aliyun_client,
-                        self._config,
-                        target.url,
-                    )
+                    self._count_body_url(target.url, capture_tasks)
                 )
 
         async def guarded(target_name: str, url: AnyHttpUrl) -> BodyCountResult:
@@ -678,6 +899,18 @@ class RoomAnalyzer:
                     target_name=target_name,
                     error=exc.public_message,
                 )
+            except CameraFetchError as exc:
+                LOGGER.warning("body count image capture failed target=%s", target_name)
+                return BodyCountResult(
+                    target_name=target_name,
+                    error=f"图片抓取失败：{exc.public_message}",
+                )
+            except OssObjectError as exc:
+                LOGGER.warning("body count OSS operation failed target=%s", target_name)
+                return BodyCountResult(
+                    target_name=target_name,
+                    error=exc.public_message,
+                )
             except Exception:
                 LOGGER.error("unexpected body count failure target=%s", target_name)
                 return BodyCountResult(target_name=target_name, error="内部处理错误")
@@ -691,15 +924,17 @@ class RoomAnalyzer:
         return tuple(results)
 
     async def analyze_all(self) -> AnalysisResults:
+        capture_tasks = self._capture_tasks_for_analysis()
+
         async def body_counts() -> tuple[BodyCountResult, ...]:
             if not self._config.body_count_enabled:
                 return ()
-            return await self._analyze_body_counts()
+            return await self._analyze_body_counts(capture_tasks)
 
         async def model_outputs() -> tuple[RoomResult, ...]:
             if not self._config.deepseek_enabled:
                 return ()
-            return await self._analyze_model_outputs()
+            return await self._analyze_model_outputs(capture_tasks)
 
         counted, modeled = await asyncio.gather(body_counts(), model_outputs())
         return AnalysisResults(body_counts=counted, model_outputs=modeled)

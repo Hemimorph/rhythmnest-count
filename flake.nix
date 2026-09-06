@@ -19,6 +19,16 @@
           pkgs = import nixpkgs { inherit system; };
           python = pkgs.python3;
           source = pkgs.nix-gitignore.gitignoreSource [ ] ./.;
+          oss2V4 = python.pkgs.oss2.overridePythonAttrs (old: rec {
+            version = "2.18.4";
+            # The PyPI sdist omits two image fixtures referenced by upstream tests.
+            doCheck = false;
+            src = pkgs.fetchPypi {
+              pname = old.pname;
+              inherit version;
+              hash = "sha256-vh56hxqMwmdyY2czMBfXgzPuj66IxyetYTlvWcHA5NA=";
+            };
+          });
         in
         {
           default = python.pkgs.buildPythonApplication {
@@ -28,14 +38,16 @@
             src = source;
 
             build-system = with python.pkgs; [ setuptools ];
-            dependencies = with python.pkgs; [
-              fastapi
-              httpx
-              json5
-              pillow
-              pydantic
-              uvicorn
-            ];
+            dependencies =
+              (with python.pkgs; [
+                fastapi
+                httpx
+                json5
+                pillow
+                pydantic
+                uvicorn
+              ])
+              ++ [ oss2V4 ];
 
             nativeCheckInputs =
               (with python.pkgs; [
@@ -76,8 +88,19 @@
         let
           pkgs = import nixpkgs { inherit system; };
           python = pkgs.python3;
+          oss2V4 = python.pkgs.oss2.overridePythonAttrs (old: rec {
+            version = "2.18.4";
+            # The PyPI sdist omits two image fixtures referenced by upstream tests.
+            doCheck = false;
+            src = pkgs.fetchPypi {
+              pname = old.pname;
+              inherit version;
+              hash = "sha256-vh56hxqMwmdyY2czMBfXgzPuj66IxyetYTlvWcHA5NA=";
+            };
+          });
           pythonEnvironment = python.withPackages (
-            packages: with packages; [
+            packages:
+            (with packages; [
               debugpy
               fastapi
               httpx
@@ -89,7 +112,8 @@
               pytest-asyncio
               setuptools
               uvicorn
-            ]
+            ])
+            ++ [ oss2V4 ]
           );
         in
         {

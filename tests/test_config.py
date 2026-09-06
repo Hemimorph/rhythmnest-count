@@ -136,6 +136,7 @@ def test_aliyun_only_configuration_is_accepted(tmp_path) -> None:
     environment = {
         "ALIBABA_CLOUD_ACCESS_KEY_ID": "access-key-id",
         "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "access-key-secret",
+        "ALIBABA_CLOUD_OSS_BUCKET": "test-body-count",
         "RHYTHMNEST_BODY_COUNT_TARGETS_JSON": json.dumps(
             body_count_target_data(), ensure_ascii=False
         ),
@@ -147,6 +148,7 @@ def test_aliyun_only_configuration_is_accepted(tmp_path) -> None:
     assert config.body_count_enabled
     assert config.rooms == ()
     assert config.body_count_targets[0].name == "里屋"
+    assert config.aliyun_oss_bucket == "test-body-count"
 
 
 def test_aliyun_access_key_pair_must_be_complete(tmp_path) -> None:
@@ -166,6 +168,17 @@ def test_configured_aliyun_credentials_require_targets(tmp_path) -> None:
     }
 
     with pytest.raises(ValidationError, match="RHYTHMNEST_BODY_COUNT_TARGETS_JSON"):
+        load_config(environ=environment, cwd=tmp_path)
+
+
+def test_configured_aliyun_credentials_require_oss_bucket(tmp_path) -> None:
+    environment = {
+        "ALIBABA_CLOUD_ACCESS_KEY_ID": "access-key-id",
+        "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "access-key-secret",
+        "RHYTHMNEST_BODY_COUNT_TARGETS_JSON": json.dumps(body_count_target_data()),
+    }
+
+    with pytest.raises(ValidationError, match="ALIBABA_CLOUD_OSS_BUCKET"):
         load_config(environ=environment, cwd=tmp_path)
 
 

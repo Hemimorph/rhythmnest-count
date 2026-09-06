@@ -29,6 +29,7 @@ DEFAULTS: dict[str, object] = {
     "RHYTHMNEST_RETRIES": 2,
     "RHYTHMNEST_MAX_PARALLEL_ROOMS": 4,
     "RHYTHMNEST_BODY_COUNT_TIMEOUT_SECONDS": 30.0,
+    "RHYTHMNEST_OSS_SIGNED_URL_EXPIRES_SECONDS": 600,
     "RHYTHMNEST_ROOMS_JSON": (),
     "RHYTHMNEST_BODY_COUNT_TARGETS_JSON": (),
     "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
@@ -37,15 +38,18 @@ DEFAULTS: dict[str, object] = {
     "DEEPSEEK_REASONING_EFFORT": "low",
     "DEEPSEEK_MAX_TOKENS": 16_384,
     "ALIBABA_CLOUD_FACEBODY_ENDPOINT": "https://facebody.cn-shanghai.aliyuncs.com",
+    "ALIBABA_CLOUD_OSS_ENDPOINT": "https://oss-cn-shanghai.aliyuncs.com",
+    "ALIBABA_CLOUD_OSS_REGION": "cn-shanghai",
 }
-OPTIONAL_SECRET_KEYS = frozenset(
+OPTIONAL_KEYS = frozenset(
     {
         "DEEPSEEK_API_KEY",
         "ALIBABA_CLOUD_ACCESS_KEY_ID",
         "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+        "ALIBABA_CLOUD_OSS_BUCKET",
     }
 )
-ALLOWED_KEYS = frozenset(DEFAULTS) | OPTIONAL_SECRET_KEYS
+ALLOWED_KEYS = frozenset(DEFAULTS) | OPTIONAL_KEYS
 
 
 class ConfigurationError(ValueError):
@@ -85,6 +89,13 @@ class RuntimeConfig(BaseModel):
     aliyun_access_key_secret: SecretStr | None = Field(
         default=None, alias="ALIBABA_CLOUD_ACCESS_KEY_SECRET", min_length=1
     )
+    aliyun_oss_bucket: str | None = Field(
+        default=None,
+        alias="ALIBABA_CLOUD_OSS_BUCKET",
+        min_length=3,
+        max_length=63,
+        pattern=r"^[a-z0-9][a-z0-9-]*[a-z0-9]$",
+    )
     host: str = Field(alias="RHYTHMNEST_HOST", min_length=1)
     port: int = Field(alias="RHYTHMNEST_PORT", ge=1, le=65535)
     log_level: Literal["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"] = Field(
@@ -106,6 +117,12 @@ class RuntimeConfig(BaseModel):
     body_count_timeout_seconds: float = Field(
         default=30.0, alias="RHYTHMNEST_BODY_COUNT_TIMEOUT_SECONDS", gt=0
     )
+    oss_signed_url_expires_seconds: int = Field(
+        default=600,
+        alias="RHYTHMNEST_OSS_SIGNED_URL_EXPIRES_SECONDS",
+        ge=60,
+        le=3600,
+    )
     deepseek_base_url: AnyHttpUrl = Field(alias="DEEPSEEK_BASE_URL")
     deepseek_model: str = Field(alias="DEEPSEEK_MODEL", min_length=1)
     deepseek_thinking: Literal["enabled", "disabled"] = Field(
@@ -119,8 +136,17 @@ class RuntimeConfig(BaseModel):
         default=AnyHttpUrl("https://facebody.cn-shanghai.aliyuncs.com"),
         alias="ALIBABA_CLOUD_FACEBODY_ENDPOINT",
     )
+    aliyun_oss_endpoint: AnyHttpUrl = Field(
+        default=AnyHttpUrl("https://oss-cn-shanghai.aliyuncs.com"),
+        alias="ALIBABA_CLOUD_OSS_ENDPOINT",
+    )
+    aliyun_oss_region: str = Field(
+        default="cn-shanghai", alias="ALIBABA_CLOUD_OSS_REGION", min_length=1
+    )
 
-    @field_validator("host", "deepseek_model", mode="before")
+    @field_validator(
+        "host", "deepseek_model", "aliyun_oss_bucket", "aliyun_oss_region", mode="before"
+    )
     @classmethod
     def strip_nonempty_strings(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
@@ -170,6 +196,11 @@ class RuntimeConfig(BaseModel):
         if self.body_count_enabled and not self.body_count_targets:
             raise ValueError(
                 "RHYTHMNEST_BODY_COUNT_TARGETS_JSON is required when Alibaba Cloud "
+                "credentials are configured"
+            )
+        if self.body_count_enabled and self.aliyun_oss_bucket is None:
+            raise ValueError(
+                "ALIBABA_CLOUD_OSS_BUCKET is required when Alibaba Cloud "
                 "credentials are configured"
             )
         if not self.deepseek_enabled and not self.body_count_enabled:

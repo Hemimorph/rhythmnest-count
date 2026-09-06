@@ -10,23 +10,53 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 from PIL import Image
+from pydantic import AnyHttpUrl
 
 from rhythmnest_count.config import RoomConfig, RuntimeConfig
 from rhythmnest_count.service import (
+    AliyunOssTemporaryObjectStore,
     AnalysisResults,
     BodyCountResult,
+    CapturedImage,
+    OssObjectError,
     RoomAnalyzer,
     RoomResult,
+    UploadedObject,
     call_aliyun_body_count,
     call_deepseek,
     format_results,
 )
 
 
-def png_bytes() -> bytes:
+def png_bytes(color: str = "white") -> bytes:
     buffer = io.BytesIO()
-    Image.new("RGB", (4, 4), color="white").save(buffer, format="PNG")
+    Image.new("RGB", (4, 4), color=color).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+class FakeObjectStore:
+    def __init__(self, *, upload_error: OssObjectError | None = None) -> None:
+        self.upload_error = upload_error
+        self.uploaded: list[tuple[str, CapturedImage]] = []
+        self.deleted: list[tuple[str, str | None]] = []
+
+    async def upload(
+        self, object_key: str, image: CapturedImage
+    ) -> UploadedObject:
+        self.uploaded.append((object_key, image))
+        if self.upload_error is not None:
+            raise self.upload_error
+        digest = hashlib.sha256(image.data).hexdigest()
+        return UploadedObject(
+            signed_url=AnyHttpUrl(
+                f"https://test-body-count.oss-cn-shanghai.aliyuncs.com/"
+                f"{digest}.png?signature=test"
+            ),
+            version_id=f"version-{digest}",
+        )
+
+    async def delete(self, object_key: str, version_id: str | None) -> None:
+        self.deleted.append((object_key, version_id))
 
 
 def make_config(
@@ -79,6 +109,7 @@ def make_config(
             {
                 "ALIBABA_CLOUD_ACCESS_KEY_ID": "test-access-key-id",
                 "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "test-access-key-secret",
+                "ALIBABA_CLOUD_OSS_BUCKET": "test-body-count",
                 "RHYTHMNEST_BODY_COUNT_TARGETS_JSON": body_count_targets,
                 "ALIBABA_CLOUD_FACEBODY_ENDPOINT": "https://facebody.aliyun.test",
             }
@@ -403,6 +434,76 @@ async def test_aliyun_request_is_signed_and_person_number_is_parsed() -> None:
 
 
 @pytest.mark.asyncio
+async def test_oss_store_deletes_the_exact_uploaded_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = make_config(
+        deepseek=False,
+        body_count_targets=[
+            {"name": "里屋", "url": "http://camera.local/inside.jpg"}
+        ],
+    )
+    put_calls: list[tuple[str, bytes, dict[str, str]]] = []
+    delete_calls: list[tuple[str, dict[str, str] | None]] = []
+
+    class Result:
+        status = 204
+        versionid = "uploaded-version-id"
+
+    class Bucket:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def sign_url(
+            self, _method: str, key: str, _expires: int, *, slash_safe: bool
+        ) -> str:
+            assert slash_safe
+            return f"https://test-body-count.oss-cn-shanghai.aliyuncs.com/{key}?sig=test"
+
+        def put_object(
+            self, key: str, data: bytes, *, headers: dict[str, str]
+        ) -> Result:
+            put_calls.append((key, data, headers))
+            return Result()
+
+        def delete_object(
+            self, key: str, *, params: dict[str, str] | None
+        ) -> Result:
+            delete_calls.append((key, params))
+            return Result()
+
+    monkeypatch.setattr("rhythmnest_count.service.oss2.AuthV4", lambda *_args: object())
+    monkeypatch.setattr("rhythmnest_count.service.oss2.Bucket", Bucket)
+    image = CapturedImage(
+        camera_index=0,
+        media_type="image/png",
+        data=png_bytes(),
+        width=4,
+        height=4,
+    )
+    store = AliyunOssTemporaryObjectStore(config)
+
+    uploaded = await store.upload("rhythmnest-count/test.png", image)
+    await store.delete("rhythmnest-count/test.png", uploaded.version_id)
+
+    assert uploaded.version_id == "uploaded-version-id"
+    assert put_calls == [
+        (
+            "rhythmnest-count/test.png",
+            image.data,
+            {
+                "Content-Type": "image/png",
+                "x-oss-object-acl": "private",
+                "x-oss-forbid-overwrite": "true",
+            },
+        )
+    ]
+    assert delete_calls == [
+        ("rhythmnest-count/test.png", {"versionId": "uploaded-version-id"})
+    ]
+
+
+@pytest.mark.asyncio
 async def test_body_count_urls_are_deduplicated_and_aliases_keep_order() -> None:
     targets = [
         {"name": "里屋", "url": "http://camera.local/inside.jpg"},
@@ -411,14 +512,26 @@ async def test_body_count_urls_are_deduplicated_and_aliases_keep_order() -> None
     ]
     config = make_config(deepseek=False, body_count_targets=targets)
     requested_urls: list[str] = []
+    object_store = FakeObjectStore()
+    inside_image = png_bytes("white")
+    outside_image = png_bytes("black")
+    counts_by_digest = {
+        hashlib.sha256(inside_image).hexdigest(): 2,
+        hashlib.sha256(outside_image).hexdigest(): 4,
+    }
+
+    def image_handler(request: httpx.Request) -> httpx.Response:
+        image = inside_image if request.url.path.endswith("inside.jpg") else outside_image
+        return httpx.Response(200, content=image, request=request)
 
     def unused_handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError(f"unexpected request: {request.url}")
+        raise AssertionError(f"unexpected model request: {request.url}")
 
     def aliyun_handler(request: httpx.Request) -> httpx.Response:
         image_url = parse_qs(request.content.decode("utf-8"))["ImageURL"][0]
         requested_urls.append(image_url)
-        count = 2 if image_url.endswith("inside.jpg") else 4
+        digest = httpx.URL(image_url).path.rsplit("/", 1)[-1].removesuffix(".png")
+        count = counts_by_digest[digest]
         return httpx.Response(
             200,
             json={"Data": {"PersonNumber": count}},
@@ -426,18 +539,21 @@ async def test_body_count_urls_are_deduplicated_and_aliases_keep_order() -> None
         )
 
     async with (
-        httpx.AsyncClient(transport=httpx.MockTransport(unused_handler)) as image_client,
+        httpx.AsyncClient(transport=httpx.MockTransport(image_handler)) as image_client,
         httpx.AsyncClient(transport=httpx.MockTransport(unused_handler)) as model_client,
         httpx.AsyncClient(transport=httpx.MockTransport(aliyun_handler)) as aliyun_client,
     ):
         results = await RoomAnalyzer(
-            config, image_client, model_client, aliyun_client
+            config, image_client, model_client, aliyun_client, object_store
         ).analyze_all()
 
-    assert sorted(requested_urls) == [
-        "http://camera.local/inside.jpg",
-        "http://camera.local/outside.jpg",
-    ]
+    assert len(requested_urls) == 2
+    assert all(url.startswith("https://test-body-count.oss-") for url in requested_urls)
+    assert len(object_store.uploaded) == 2
+    assert {key for key, _ in object_store.deleted} == {
+        key for key, _ in object_store.uploaded
+    }
+    assert all(version_id is not None for _, version_id in object_store.deleted)
     assert [result.target_name for result in results.body_counts] == [
         "里屋",
         "里屋别名",
@@ -507,6 +623,53 @@ async def test_camera_urls_are_deduplicated_across_rooms_and_within_a_room() -> 
 
 
 @pytest.mark.asyncio
+async def test_camera_fetch_is_shared_by_deepseek_and_body_count() -> None:
+    shared_url = "http://camera.local/entrance.png"
+    config = make_config(
+        body_count_targets=[{"name": "门口", "url": shared_url}]
+    )
+    image_requests: dict[str, int] = {}
+    object_store = FakeObjectStore()
+
+    def image_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        image_requests[path] = image_requests.get(path, 0) + 1
+        return httpx.Response(200, content=png_bytes(), request=request)
+
+    def model_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": "2人"}}
+                ]
+            },
+            request=request,
+        )
+
+    def aliyun_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"Data": {"PersonNumber": 2}},
+            request=request,
+        )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(image_handler)) as image_client,
+        httpx.AsyncClient(transport=httpx.MockTransport(model_handler)) as model_client,
+        httpx.AsyncClient(transport=httpx.MockTransport(aliyun_handler)) as aliyun_client,
+    ):
+        results = await RoomAnalyzer(
+            config, image_client, model_client, aliyun_client, object_store
+        ).analyze_all()
+
+    assert image_requests["/entrance.png"] == 1
+    assert sum(image_requests.values()) == 2
+    assert results.body_counts[0].person_number == 2
+    assert results.model_outputs[0].conclusion == "2人"
+
+
+@pytest.mark.asyncio
 async def test_aliyun_and_deepseek_requests_run_concurrently() -> None:
     config = make_config(
         body_count_targets=[
@@ -547,9 +710,10 @@ async def test_aliyun_and_deepseek_requests_run_concurrently() -> None:
         httpx.AsyncClient(transport=httpx.MockTransport(model_handler)) as model_client,
         httpx.AsyncClient(transport=httpx.MockTransport(aliyun_handler)) as aliyun_client,
     ):
+        object_store = FakeObjectStore()
         analysis = asyncio.create_task(
             RoomAnalyzer(
-                config, image_client, model_client, aliyun_client
+                config, image_client, model_client, aliyun_client, object_store
             ).analyze_all()
         )
         try:
@@ -565,6 +729,80 @@ async def test_aliyun_and_deepseek_requests_run_concurrently() -> None:
 
     assert results.body_counts[0].person_number == 2
     assert results.model_outputs[0].conclusion == "2人"
+    assert len(object_store.deleted) == 1
+
+
+@pytest.mark.asyncio
+async def test_oss_object_is_deleted_when_body_count_call_fails() -> None:
+    config = make_config(
+        deepseek=False,
+        body_count_targets=[
+            {"name": "里屋", "url": "http://camera.local/inside.jpg"}
+        ],
+    )
+    object_store = FakeObjectStore()
+
+    def image_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=png_bytes(), request=request)
+
+    def unused_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    def aliyun_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, request=request)
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(image_handler)) as image_client,
+        httpx.AsyncClient(transport=httpx.MockTransport(unused_handler)) as model_client,
+        httpx.AsyncClient(transport=httpx.MockTransport(aliyun_handler)) as aliyun_client,
+    ):
+        results = await RoomAnalyzer(
+            config, image_client, model_client, aliyun_client, object_store
+        ).analyze_all()
+
+    assert results.body_counts[0].error == "阿里云请求参数无效"
+    assert len(object_store.uploaded) == 1
+    assert object_store.deleted == [
+        (
+            object_store.uploaded[0][0],
+            f"version-{hashlib.sha256(object_store.uploaded[0][1].data).hexdigest()}",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_oss_delete_is_attempted_when_upload_fails() -> None:
+    config = make_config(
+        deepseek=False,
+        body_count_targets=[
+            {"name": "里屋", "url": "http://camera.local/inside.jpg"}
+        ],
+    )
+    object_store = FakeObjectStore(
+        upload_error=OssObjectError("OSS临时图片上传失败")
+    )
+
+    def image_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=png_bytes(), request=request)
+
+    def unused_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(image_handler)) as image_client,
+        httpx.AsyncClient(transport=httpx.MockTransport(unused_handler)) as unused_client,
+    ):
+        results = await RoomAnalyzer(
+            config,
+            image_client,
+            unused_client,
+            unused_client,
+            object_store,
+        ).analyze_all()
+
+    assert results.body_counts[0].error == "OSS临时图片上传失败"
+    assert len(object_store.uploaded) == 1
+    assert object_store.deleted == [(object_store.uploaded[0][0], None)]
 
 
 def test_combined_formatter_uses_requested_sections() -> None:
