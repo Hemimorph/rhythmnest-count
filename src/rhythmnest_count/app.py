@@ -23,8 +23,11 @@ def create_app(config: RuntimeConfig, *, analyzer: RoomAnalyzer | None = None) -
         async with (
             httpx.AsyncClient(follow_redirects=True) as image_client,
             httpx.AsyncClient() as model_client,
+            httpx.AsyncClient() as aliyun_client,
         ):
-            app.state.analyzer = RoomAnalyzer(config, image_client, model_client)
+            app.state.analyzer = RoomAnalyzer(
+                config, image_client, model_client, aliyun_client
+            )
             yield
 
     app = FastAPI(
@@ -39,7 +42,7 @@ def create_app(config: RuntimeConfig, *, analyzer: RoomAnalyzer | None = None) -
     async def count(request: Request) -> PlainTextResponse:
         room_analyzer: RoomAnalyzer = request.app.state.analyzer
         results = await room_analyzer.analyze_all()
-        status_code = 200 if any(result.succeeded for result in results) else 502
+        status_code = 200 if results.succeeded else 502
         return PlainTextResponse(format_results(results), status_code=status_code)
 
     @app.get("/count/stream", response_class=StreamingResponse)

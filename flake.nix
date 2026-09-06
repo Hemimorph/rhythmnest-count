@@ -53,10 +53,10 @@
             '';
             pythonImportsCheck = [ "rhythmnest_count" ];
             meta = {
-              description = "Count room occupancy from camera snapshots with DeepSeek vision";
+              description = "Count room occupancy with Alibaba Cloud and DeepSeek vision";
               longDescription = ''
-                A stateless HTTP service that fetches camera snapshots, groups them by room,
-                and asks the DeepSeek vision API for a plain-text occupancy conclusion.
+                A stateless HTTP service that concurrently calls Alibaba Cloud body counting
+                and groups camera snapshots into DeepSeek vision requests.
               '';
               license = pkgs.lib.licenses.agpl3Only;
               maintainers = [ pkgs.lib.maintainers.Cryolitia ];

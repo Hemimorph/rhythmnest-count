@@ -28,14 +28,24 @@ DEFAULTS: dict[str, object] = {
     "RHYTHMNEST_HEARTBEAT_INTERVAL_SECONDS": 5.0,
     "RHYTHMNEST_RETRIES": 2,
     "RHYTHMNEST_MAX_PARALLEL_ROOMS": 4,
+    "RHYTHMNEST_BODY_COUNT_TIMEOUT_SECONDS": 30.0,
+    "RHYTHMNEST_ROOMS_JSON": (),
+    "RHYTHMNEST_BODY_COUNT_TARGETS_JSON": (),
     "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
     "DEEPSEEK_MODEL": "deepseek-v4-flash-vision-exp",
     "DEEPSEEK_THINKING": "enabled",
     "DEEPSEEK_REASONING_EFFORT": "low",
     "DEEPSEEK_MAX_TOKENS": 16_384,
+    "ALIBABA_CLOUD_FACEBODY_ENDPOINT": "https://facebody.cn-shanghai.aliyuncs.com",
 }
-REQUIRED_KEYS = frozenset({"DEEPSEEK_API_KEY", "RHYTHMNEST_ROOMS_JSON"})
-ALLOWED_KEYS = frozenset(DEFAULTS) | REQUIRED_KEYS
+OPTIONAL_SECRET_KEYS = frozenset(
+    {
+        "DEEPSEEK_API_KEY",
+        "ALIBABA_CLOUD_ACCESS_KEY_ID",
+        "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+    }
+)
+ALLOWED_KEYS = frozenset(DEFAULTS) | OPTIONAL_SECRET_KEYS
 
 
 class ConfigurationError(ValueError):
@@ -49,20 +59,31 @@ class RoomConfig(BaseModel):
     prompt: str = Field(min_length=1)
     cameras: tuple[AnyHttpUrl, ...] = Field(min_length=1, max_length=600)
 
-    @model_validator(mode="after")
-    def camera_urls_are_unique(self) -> Self:
-        urls = [str(camera) for camera in self.cameras]
-        if len(urls) != len(set(urls)):
-            raise ValueError("camera URLs must be unique within a room")
-        return self
+
+class BodyCountTargetConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+
+    name: str = Field(min_length=1)
+    url: AnyHttpUrl
 
 
 class RuntimeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
 
-    api_key: SecretStr = Field(alias="DEEPSEEK_API_KEY", min_length=1)
+    api_key: SecretStr | None = Field(
+        default=None, alias="DEEPSEEK_API_KEY", min_length=1
+    )
     rooms: tuple[RoomConfig, ...] = Field(
-        alias="RHYTHMNEST_ROOMS_JSON", min_length=1
+        default=(), alias="RHYTHMNEST_ROOMS_JSON"
+    )
+    body_count_targets: tuple[BodyCountTargetConfig, ...] = Field(
+        default=(), alias="RHYTHMNEST_BODY_COUNT_TARGETS_JSON", max_length=600
+    )
+    aliyun_access_key_id: SecretStr | None = Field(
+        default=None, alias="ALIBABA_CLOUD_ACCESS_KEY_ID", min_length=1
+    )
+    aliyun_access_key_secret: SecretStr | None = Field(
+        default=None, alias="ALIBABA_CLOUD_ACCESS_KEY_SECRET", min_length=1
     )
     host: str = Field(alias="RHYTHMNEST_HOST", min_length=1)
     port: int = Field(alias="RHYTHMNEST_PORT", ge=1, le=65535)
@@ -82,6 +103,9 @@ class RuntimeConfig(BaseModel):
     max_parallel_rooms: int = Field(
         alias="RHYTHMNEST_MAX_PARALLEL_ROOMS", ge=1, le=100
     )
+    body_count_timeout_seconds: float = Field(
+        default=30.0, alias="RHYTHMNEST_BODY_COUNT_TIMEOUT_SECONDS", gt=0
+    )
     deepseek_base_url: AnyHttpUrl = Field(alias="DEEPSEEK_BASE_URL")
     deepseek_model: str = Field(alias="DEEPSEEK_MODEL", min_length=1)
     deepseek_thinking: Literal["enabled", "disabled"] = Field(
@@ -91,6 +115,10 @@ class RuntimeConfig(BaseModel):
         alias="DEEPSEEK_REASONING_EFFORT"
     )
     deepseek_max_tokens: int = Field(alias="DEEPSEEK_MAX_TOKENS", ge=1, le=384_000)
+    aliyun_facebody_endpoint: AnyHttpUrl = Field(
+        default=AnyHttpUrl("https://facebody.cn-shanghai.aliyuncs.com"),
+        alias="ALIBABA_CLOUD_FACEBODY_ENDPOINT",
+    )
 
     @field_validator("host", "deepseek_model", mode="before")
     @classmethod
@@ -107,11 +135,47 @@ class RuntimeConfig(BaseModel):
     def normalize_lowercase_choices(cls, value: object) -> object:
         return value.strip().lower() if isinstance(value, str) else value
 
+    @property
+    def deepseek_enabled(self) -> bool:
+        return self.api_key is not None
+
+    @property
+    def body_count_enabled(self) -> bool:
+        return (
+            self.aliyun_access_key_id is not None
+            and self.aliyun_access_key_secret is not None
+        )
+
     @model_validator(mode="after")
-    def room_names_are_unique(self) -> Self:
+    def validate_services_and_names(self) -> Self:
         names = [room.name for room in self.rooms]
         if len(names) != len(set(names)):
             raise ValueError("room names must be unique")
+
+        target_names = [target.name for target in self.body_count_targets]
+        if len(target_names) != len(set(target_names)):
+            raise ValueError("body count target names must be unique")
+
+        has_access_key_id = self.aliyun_access_key_id is not None
+        has_access_key_secret = self.aliyun_access_key_secret is not None
+        if has_access_key_id != has_access_key_secret:
+            raise ValueError(
+                "ALIBABA_CLOUD_ACCESS_KEY_ID and "
+                "ALIBABA_CLOUD_ACCESS_KEY_SECRET must be configured together"
+            )
+        if self.deepseek_enabled and not self.rooms:
+            raise ValueError(
+                "RHYTHMNEST_ROOMS_JSON is required when DEEPSEEK_API_KEY is configured"
+            )
+        if self.body_count_enabled and not self.body_count_targets:
+            raise ValueError(
+                "RHYTHMNEST_BODY_COUNT_TARGETS_JSON is required when Alibaba Cloud "
+                "credentials are configured"
+            )
+        if not self.deepseek_enabled and not self.body_count_enabled:
+            raise ValueError(
+                "configure DEEPSEEK_API_KEY or Alibaba Cloud AccessKey credentials"
+            )
         return self
 
 
@@ -143,13 +207,13 @@ def _load_env_file(path: Path) -> dict[str, Any]:
     return value
 
 
-def _decode_rooms(value: object) -> object:
+def _decode_json5(value: object, key: str) -> object:
     if not isinstance(value, str):
         return value
     try:
         decoded: object = json5.loads(value)
     except ValueError:
-        raise ConfigurationError("RHYTHMNEST_ROOMS_JSON contains invalid JSON5") from None
+        raise ConfigurationError(f"{key} contains invalid JSON5") from None
     return decoded
 
 
@@ -169,11 +233,8 @@ def load_config(
         if key in environment:
             merged[key] = environment[key]
 
-    missing = sorted(key for key in REQUIRED_KEYS if key not in merged)
-    if missing:
-        raise ConfigurationError(f"missing required configuration: {', '.join(missing)}")
-
-    merged["RHYTHMNEST_ROOMS_JSON"] = _decode_rooms(merged["RHYTHMNEST_ROOMS_JSON"])
+    for key in ("RHYTHMNEST_ROOMS_JSON", "RHYTHMNEST_BODY_COUNT_TARGETS_JSON"):
+        merged[key] = _decode_json5(merged[key], key)
     return RuntimeConfig.model_validate(merged)
 
 

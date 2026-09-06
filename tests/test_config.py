@@ -18,6 +18,10 @@ def room_data(name: str = "一号房") -> list[dict[str, object]]:
     ]
 
 
+def body_count_target_data(name: str = "里屋") -> list[dict[str, str]]:
+    return [{"name": name, "url": "http://camera.local/inside.jpg"}]
+
+
 def required_environment() -> dict[str, str]:
     return {
         "DEEPSEEK_API_KEY": "test-key",
@@ -35,6 +39,8 @@ def test_defaults_are_applied(tmp_path) -> None:
     assert config.deepseek_model == "deepseek-v4-flash-vision-exp"
     assert config.deepseek_max_tokens == 16_384
     assert config.rooms[0].name == "一号房"
+    assert config.deepseek_enabled
+    assert not config.body_count_enabled
     assert config.api_key.get_secret_value() == "test-key"
 
 
@@ -96,8 +102,8 @@ def test_invalid_env_file_json5_is_rejected(tmp_path) -> None:
         load_config(environ=required_environment(), cwd=tmp_path)
 
 
-def test_missing_required_configuration_is_rejected(tmp_path) -> None:
-    with pytest.raises(ConfigurationError, match="DEEPSEEK_API_KEY"):
+def test_missing_both_service_credentials_is_rejected(tmp_path) -> None:
+    with pytest.raises(ValidationError, match="configure DEEPSEEK_API_KEY"):
         load_config(environ={}, cwd=tmp_path)
 
 
@@ -111,7 +117,7 @@ def test_duplicate_room_names_are_rejected(tmp_path) -> None:
         load_config(environ=environment, cwd=tmp_path)
 
 
-def test_duplicate_camera_urls_are_rejected(tmp_path) -> None:
+def test_duplicate_camera_urls_are_accepted_for_runtime_deduplication(tmp_path) -> None:
     rooms = room_data()
     rooms[0]["cameras"] = [
         "http://camera.local/snapshot.jpg",
@@ -121,7 +127,55 @@ def test_duplicate_camera_urls_are_rejected(tmp_path) -> None:
         "RHYTHMNEST_ROOMS_JSON": json.dumps(rooms, ensure_ascii=False)
     }
 
-    with pytest.raises(ValidationError, match="camera URLs must be unique"):
+    config = load_config(environ=environment, cwd=tmp_path)
+
+    assert len(config.rooms[0].cameras) == 2
+
+
+def test_aliyun_only_configuration_is_accepted(tmp_path) -> None:
+    environment = {
+        "ALIBABA_CLOUD_ACCESS_KEY_ID": "access-key-id",
+        "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "access-key-secret",
+        "RHYTHMNEST_BODY_COUNT_TARGETS_JSON": json.dumps(
+            body_count_target_data(), ensure_ascii=False
+        ),
+    }
+
+    config = load_config(environ=environment, cwd=tmp_path)
+
+    assert not config.deepseek_enabled
+    assert config.body_count_enabled
+    assert config.rooms == ()
+    assert config.body_count_targets[0].name == "里屋"
+
+
+def test_aliyun_access_key_pair_must_be_complete(tmp_path) -> None:
+    environment = {
+        "ALIBABA_CLOUD_ACCESS_KEY_ID": "access-key-id",
+        "RHYTHMNEST_BODY_COUNT_TARGETS_JSON": json.dumps(body_count_target_data()),
+    }
+
+    with pytest.raises(ValidationError, match="must be configured together"):
+        load_config(environ=environment, cwd=tmp_path)
+
+
+def test_configured_aliyun_credentials_require_targets(tmp_path) -> None:
+    environment = {
+        "ALIBABA_CLOUD_ACCESS_KEY_ID": "access-key-id",
+        "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "access-key-secret",
+    }
+
+    with pytest.raises(ValidationError, match="RHYTHMNEST_BODY_COUNT_TARGETS_JSON"):
+        load_config(environ=environment, cwd=tmp_path)
+
+
+def test_duplicate_body_count_target_names_are_rejected(tmp_path) -> None:
+    targets = body_count_target_data() + body_count_target_data()
+    environment = required_environment() | {
+        "RHYTHMNEST_BODY_COUNT_TARGETS_JSON": json.dumps(targets, ensure_ascii=False)
+    }
+
+    with pytest.raises(ValidationError, match="body count target names must be unique"):
         load_config(environ=environment, cwd=tmp_path)
 
 

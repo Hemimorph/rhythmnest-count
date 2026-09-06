@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rhythmnest-count"
 version = "0.1.0"
-description = "Stateless room occupancy counting service backed by DeepSeek vision"
+description = "Stateless occupancy counting service backed by Alibaba Cloud and DeepSeek vision"
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]

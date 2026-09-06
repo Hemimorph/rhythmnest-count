@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import io
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote, urlencode, urlsplit
+from uuid import uuid4
 
 import httpx
 from PIL import Image, UnidentifiedImageError
@@ -54,6 +59,13 @@ class ModelCallError(Exception):
         self.retryable = retryable
 
 
+class BodyCountCallError(Exception):
+    def __init__(self, public_message: str, *, retryable: bool = False) -> None:
+        super().__init__(public_message)
+        self.public_message = public_message
+        self.retryable = retryable
+
+
 @dataclass(frozen=True, slots=True)
 class CapturedImage:
     camera_index: int
@@ -73,6 +85,29 @@ class RoomResult:
     @property
     def succeeded(self) -> bool:
         return self.conclusion is not None and self.error is None
+
+
+@dataclass(frozen=True, slots=True)
+class BodyCountResult:
+    target_name: str
+    person_number: int | None = None
+    error: str | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        return self.person_number is not None and self.error is None
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisResults:
+    body_counts: tuple[BodyCountResult, ...] = ()
+    model_outputs: tuple[RoomResult, ...] = ()
+
+    @property
+    def succeeded(self) -> bool:
+        return any(result.succeeded for result in self.body_counts) or any(
+            result.succeeded for result in self.model_outputs
+        )
 
 
 def validate_image(camera_index: int, data: bytes) -> CapturedImage:
@@ -221,7 +256,7 @@ def _parse_model_response(response: httpx.Response) -> str:
 
     if finish_reason != "stop":
         if finish_reason == "length":
-            raise ModelCallError("模型结论被截断")
+            raise ModelCallError("蓝色大鲸鱼思考已力竭……")
         if finish_reason == "content_filter":
             raise ModelCallError("模型结论被内容过滤")
         raise ModelCallError("模型未正常完成结论")
@@ -271,10 +306,14 @@ async def call_deepseek(
     room: RoomConfig,
     images: list[CapturedImage],
 ) -> str:
+    api_key = config.api_key
+    if api_key is None:
+        raise ModelCallError("未配置DeepSeek API Key")
+
     payload = _build_model_payload(config, room, images)
     endpoint = f"{str(config.deepseek_base_url).rstrip('/')}/chat/completions"
     headers = {
-        "Authorization": f"Bearer {config.api_key.get_secret_value()}",
+        "Authorization": f"Bearer {api_key.get_secret_value()}",
         "Content-Type": "application/json",
     }
 
@@ -304,23 +343,174 @@ async def call_deepseek(
     raise last_error
 
 
+def _body_count_error_for_status(status_code: int) -> BodyCountCallError:
+    if status_code in {401, 403}:
+        return BodyCountCallError("阿里云认证或授权失败")
+    if status_code == 429:
+        return BodyCountCallError("阿里云服务限流", retryable=True)
+    if status_code in {408, 425} or status_code >= 500:
+        return BodyCountCallError("阿里云服务暂时不可用", retryable=True)
+    if status_code in {400, 422}:
+        return BodyCountCallError("阿里云请求参数无效")
+    return BodyCountCallError("阿里云服务返回异常状态")
+
+
+def _parse_body_count_response(response: httpx.Response) -> int:
+    try:
+        person_number = response.json()["Data"]["PersonNumber"]
+    except (ValueError, KeyError, TypeError):
+        raise BodyCountCallError("阿里云响应格式无效") from None
+
+    if (
+        isinstance(person_number, bool)
+        or not isinstance(person_number, int)
+        or person_number < 0
+    ):
+        raise BodyCountCallError("阿里云响应格式无效")
+    return person_number
+
+
+def _build_aliyun_request(
+    config: RuntimeConfig, image_url: AnyHttpUrl
+) -> tuple[str, bytes, dict[str, str]]:
+    access_key_id = config.aliyun_access_key_id
+    access_key_secret = config.aliyun_access_key_secret
+    if access_key_id is None or access_key_secret is None:
+        raise BodyCountCallError("未配置阿里云 AccessKey")
+
+    endpoint = f"{str(config.aliyun_facebody_endpoint).rstrip('/')}/"
+    endpoint_parts = urlsplit(endpoint)
+    host = endpoint_parts.netloc
+    canonical_uri = endpoint_parts.path or "/"
+    body = urlencode(
+        {"ImageURL": str(image_url)}, quote_via=quote, safe="-_.~"
+    ).encode("utf-8")
+    payload_hash = hashlib.sha256(body).hexdigest()
+    headers = {
+        "content-type": "application/x-www-form-urlencoded",
+        "host": host,
+        "x-acs-action": "DetectBodyCount",
+        "x-acs-content-sha256": payload_hash,
+        "x-acs-date": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "x-acs-signature-nonce": str(uuid4()),
+        "x-acs-version": "2019-12-30",
+    }
+    signed_header_names = sorted(headers)
+    canonical_headers = "".join(
+        f"{name}:{headers[name].strip()}\n" for name in signed_header_names
+    )
+    signed_headers = ";".join(signed_header_names)
+    canonical_request = "\n".join(
+        [
+            "POST",
+            canonical_uri,
+            "",
+            canonical_headers,
+            signed_headers,
+            payload_hash,
+        ]
+    )
+    string_to_sign = (
+        "ACS3-HMAC-SHA256\n"
+        f"{hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()}"
+    )
+    signature = hmac.new(
+        access_key_secret.get_secret_value().encode("utf-8"),
+        string_to_sign.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    headers["authorization"] = (
+        "ACS3-HMAC-SHA256 "
+        f"Credential={access_key_id.get_secret_value()},"
+        f"SignedHeaders={signed_headers},Signature={signature}"
+    )
+    return endpoint, body, headers
+
+
+async def call_aliyun_body_count(
+    client: httpx.AsyncClient,
+    config: RuntimeConfig,
+    image_url: AnyHttpUrl,
+) -> int:
+    last_error = BodyCountCallError("阿里云人体计数调用失败")
+    for attempt in range(config.retries + 1):
+        endpoint, body, headers = _build_aliyun_request(config, image_url)
+        try:
+            response = await client.post(
+                endpoint,
+                content=body,
+                headers=headers,
+                timeout=config.body_count_timeout_seconds,
+            )
+            if response.status_code >= 400:
+                raise _body_count_error_for_status(response.status_code)
+            return _parse_body_count_response(response)
+        except httpx.TimeoutException:
+            last_error = BodyCountCallError("阿里云人体计数超时", retryable=True)
+        except httpx.TransportError:
+            last_error = BodyCountCallError("阿里云网络连接失败", retryable=True)
+        except BodyCountCallError as exc:
+            last_error = exc
+
+        if not last_error.retryable or attempt == config.retries:
+            raise last_error
+        await _retry_delay(attempt)
+
+    raise last_error
+
+
 class RoomAnalyzer:
     def __init__(
         self,
         config: RuntimeConfig,
         image_client: httpx.AsyncClient,
         model_client: httpx.AsyncClient,
+        aliyun_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._config = config
         self._image_client = image_client
         self._model_client = model_client
+        self._aliyun_client = aliyun_client or model_client
+
+    def _capture_tasks_for_rooms(self) -> dict[str, asyncio.Task[CapturedImage]]:
+        tasks: dict[str, asyncio.Task[CapturedImage]] = {}
+        for room in self._config.rooms:
+            for camera_url in room.cameras:
+                key = str(camera_url)
+                if key not in tasks:
+                    tasks[key] = asyncio.create_task(
+                        fetch_camera_image(
+                            self._image_client,
+                            camera_url,
+                            0,
+                            timeout_seconds=self._config.fetch_timeout_seconds,
+                            retries=self._config.retries,
+                        )
+                    )
+        return tasks
 
     async def analyze_room(
         self,
         room: RoomConfig,
         *,
         model_semaphore: asyncio.Semaphore | None = None,
+        capture_tasks: dict[str, asyncio.Task[CapturedImage]] | None = None,
     ) -> RoomResult:
+        if capture_tasks is None:
+            capture_tasks = {}
+            for camera_url in room.cameras:
+                key = str(camera_url)
+                if key not in capture_tasks:
+                    capture_tasks[key] = asyncio.create_task(
+                        fetch_camera_image(
+                            self._image_client,
+                            camera_url,
+                            0,
+                            timeout_seconds=self._config.fetch_timeout_seconds,
+                            retries=self._config.retries,
+                        )
+                    )
+
         task_started = time.perf_counter()
         status = "exception"
         try:
@@ -328,6 +518,7 @@ class RoomAnalyzer:
                 room,
                 task_started=task_started,
                 model_semaphore=model_semaphore,
+                capture_tasks=capture_tasks,
             )
             status = "success" if result.succeeded else "error"
             return result
@@ -348,19 +539,19 @@ class RoomAnalyzer:
         *,
         task_started: float,
         model_semaphore: asyncio.Semaphore | None,
+        capture_tasks: dict[str, asyncio.Task[CapturedImage]],
     ) -> RoomResult:
+        unique_cameras: list[tuple[int, AnyHttpUrl]] = []
+        seen_urls: set[str] = set()
+        for camera_index, camera_url in enumerate(room.cameras, start=1):
+            key = str(camera_url)
+            if key not in seen_urls:
+                seen_urls.add(key)
+                unique_cameras.append((camera_index, camera_url))
+
         capture_started = time.perf_counter()
         capture_results = await asyncio.gather(
-            *(
-                fetch_camera_image(
-                    self._image_client,
-                    camera_url,
-                    camera_index,
-                    timeout_seconds=self._config.fetch_timeout_seconds,
-                    retries=self._config.retries,
-                )
-                for camera_index, camera_url in enumerate(room.cameras, start=1)
-            ),
+            *(capture_tasks[str(camera_url)] for _, camera_url in unique_cameras),
             return_exceptions=True,
         )
         _log_room_stage_timing(
@@ -369,9 +560,9 @@ class RoomAnalyzer:
 
         images: list[CapturedImage] = []
         warnings: list[str] = []
-        for camera_index, result in enumerate(capture_results, start=1):
+        for (camera_index, _), result in zip(unique_cameras, capture_results, strict=True):
             if isinstance(result, CapturedImage):
-                images.append(result)
+                images.append(replace(result, camera_index=camera_index))
             elif isinstance(result, CameraFetchError):
                 warnings.append(f"机位{camera_index}抓取失败：{result.public_message}")
                 LOGGER.warning(
@@ -437,29 +628,111 @@ class RoomAnalyzer:
             warnings=tuple(warnings),
         )
 
-    async def analyze_all(self) -> list[RoomResult]:
+    async def _analyze_model_outputs(self) -> tuple[RoomResult, ...]:
         semaphore = asyncio.Semaphore(self._config.max_parallel_rooms)
+        capture_tasks = self._capture_tasks_for_rooms()
 
         async def guarded(room: RoomConfig) -> RoomResult:
             try:
-                return await self.analyze_room(room, model_semaphore=semaphore)
+                return await self.analyze_room(
+                    room,
+                    model_semaphore=semaphore,
+                    capture_tasks=capture_tasks,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception:
                 LOGGER.error("unexpected room analysis failure room=%s", room.name)
                 return RoomResult(room_name=room.name, error="内部处理错误")
 
-        return await asyncio.gather(*(guarded(room) for room in self._config.rooms))
+        results = await asyncio.gather(
+            *(guarded(room) for room in self._config.rooms)
+        )
+        return tuple(results)
+
+    async def _analyze_body_counts(self) -> tuple[BodyCountResult, ...]:
+        request_tasks: dict[str, asyncio.Task[int]] = {}
+        for target in self._config.body_count_targets:
+            key = str(target.url)
+            if key not in request_tasks:
+                request_tasks[key] = asyncio.create_task(
+                    call_aliyun_body_count(
+                        self._aliyun_client,
+                        self._config,
+                        target.url,
+                    )
+                )
+
+        async def guarded(target_name: str, url: AnyHttpUrl) -> BodyCountResult:
+            try:
+                person_number = await request_tasks[str(url)]
+                return BodyCountResult(
+                    target_name=target_name,
+                    person_number=person_number,
+                )
+            except asyncio.CancelledError:
+                raise
+            except BodyCountCallError as exc:
+                LOGGER.warning("body count call failed target=%s", target_name)
+                return BodyCountResult(
+                    target_name=target_name,
+                    error=exc.public_message,
+                )
+            except Exception:
+                LOGGER.error("unexpected body count failure target=%s", target_name)
+                return BodyCountResult(target_name=target_name, error="内部处理错误")
+
+        results = await asyncio.gather(
+            *(
+                guarded(target.name, target.url)
+                for target in self._config.body_count_targets
+            )
+        )
+        return tuple(results)
+
+    async def analyze_all(self) -> AnalysisResults:
+        async def body_counts() -> tuple[BodyCountResult, ...]:
+            if not self._config.body_count_enabled:
+                return ()
+            return await self._analyze_body_counts()
+
+        async def model_outputs() -> tuple[RoomResult, ...]:
+            if not self._config.deepseek_enabled:
+                return ()
+            return await self._analyze_model_outputs()
+
+        counted, modeled = await asyncio.gather(body_counts(), model_outputs())
+        return AnalysisResults(body_counts=counted, model_outputs=modeled)
 
 
-def format_results(results: list[RoomResult]) -> str:
-    lines: list[str] = []
-    for result in results:
-        if result.succeeded:
-            line = f"{result.room_name}：{result.conclusion}"
-        else:
-            line = f"{result.room_name}：错误：{result.error or '未知错误'}"
-        if result.warnings:
-            line += f"（{'；'.join(result.warnings)}）"
-        lines.append(line)
-    return "\n\n".join(lines)
+def _format_model_result(result: RoomResult) -> str:
+    if result.succeeded:
+        line = f"{result.room_name}：{result.conclusion}"
+    else:
+        line = f"{result.room_name}：错误：{result.error or '未知错误'}"
+    if result.warnings:
+        line += f"（{'；'.join(result.warnings)}）"
+    return line
+
+
+def format_results(results: AnalysisResults) -> str:
+    sections: list[str] = []
+    if results.body_counts:
+        body_count_parts: list[str] = []
+        for result in results.body_counts:
+            if result.succeeded:
+                body_count_parts.append(
+                    f"{result.target_name}：{result.person_number}"
+                )
+            else:
+                body_count_parts.append(
+                    f"{result.target_name}：错误：{result.error or '未知错误'}"
+                )
+        sections.append(f"人体计数：\n{'，'.join(body_count_parts)}")
+
+    if results.model_outputs:
+        lines = [_format_model_result(result) for result in results.model_outputs]
+        model_text = "\n".join(lines)
+        sections.append(f"大模型输出：\n{model_text}")
+
+    return "\n\n".join(sections)
